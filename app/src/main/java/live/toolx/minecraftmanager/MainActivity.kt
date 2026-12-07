@@ -54,7 +54,7 @@ private val Red = Color(0xFFB74A3F)
 private val Border = Color(0xFFE1E5DC)
 private const val DefaultEndpoint = "https://10.130.29.121:8080"
 
-private data class PlayerSession(val name: String, val joinedAt: Long, val durationSeconds: Long?)
+private data class PlayerSession(val name: String, val joinedAt: Long, val durationSeconds: Long?, val version: String)
 private data class Telemetry(
     val cpu: Double? = null,
     val ramMib: Double? = null,
@@ -120,7 +120,8 @@ private fun optionalTelemetry(base: String, token: String): Telemetry {
             list.add(PlayerSession(
                 name,
                 entry.optLong("joinedAt", 0L),
-                if (entry.has("durationSeconds")) entry.optLong("durationSeconds") else null
+                if (entry.has("durationSeconds")) entry.optLong("durationSeconds") else null,
+                entry.optString("version", "Unknown")
             ))
         }
         players = list
@@ -438,6 +439,7 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
                                     Spacer(Modifier.width(12.dp))
                                     Column(Modifier.weight(1f)) {
                                         Text(player.name, fontWeight = FontWeight.Bold, color = Ink)
+                                        Text(player.version, fontSize = 12.sp, color = Green)
                                         Text(
                                             if (player.joinedAt > 0) "Joined " + java.text.SimpleDateFormat("hh:mm a", Locale.getDefault()).format(java.util.Date(player.joinedAt * 1000))
                                             else "Join time unavailable",
@@ -487,9 +489,7 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
                     ) { Text(if (busy) "STARTING..." else "START SERVER") }
                 }
                 Spacer(Modifier.height(18.dp))
-                OutlinedButton(onClick = { token = ""; connected = false; running = false; telemetry = Telemetry() }, modifier = Modifier.fillMaxWidth()) {
-                    Text("LOCK MANAGER")
-                }
+
             }
             if (error.isNotBlank()) {
                 Spacer(Modifier.height(18.dp))
