@@ -52,7 +52,7 @@ private val Lime = Color(0xFFD4EF9D)
 private val Muted = Color(0xFF687369)
 private val Red = Color(0xFFB74A3F)
 private val Border = Color(0xFFE1E5DC)
-private const val DefaultEndpoint = "https://essex-households-starting-technological.trycloudflare.com"
+private const val DefaultEndpoint = "https://10.130.29.121:8080"
 
 private data class PlayerSession(val name: String, val joinedAt: Long, val durationSeconds: Long?)
 private data class Telemetry(
@@ -68,6 +68,21 @@ private class ApiError(message: String) : Exception(message)
 
 private fun callApi(base: String, token: String, path: String, method: String = "GET"): JSONObject {
     val connection = (URL(base.trimEnd('/') + path).openConnection() as HttpURLConnection)
+    val tls = connection as javax.net.ssl.HttpsURLConnection
+    val pin = "7EF96D23F3A453EF83E3180B8109311D1421033B23A175F8F132AD5A74B75DD1"
+    val trust = object : javax.net.ssl.X509TrustManager {
+        override fun getAcceptedIssuers() = emptyArray<java.security.cert.X509Certificate>()
+        override fun checkClientTrusted(c: Array<java.security.cert.X509Certificate>, a: String) { throw java.security.cert.CertificateException("Client trust unsupported") }
+        override fun checkServerTrusted(c: Array<java.security.cert.X509Certificate>, a: String) {
+            val leaf = c.firstOrNull() ?: throw java.security.cert.CertificateException("Missing certificate")
+            leaf.checkValidity()
+            val hash = java.security.MessageDigest.getInstance("SHA-256").digest(leaf.encoded).joinToString("") { "%02X".format(it.toInt() and 255) }
+            if (hash != pin) throw java.security.cert.CertificateException("PC certificate mismatch")
+        }
+    }
+    tls.sslSocketFactory = javax.net.ssl.SSLContext.getInstance("TLS").apply { init(null, arrayOf<javax.net.ssl.TrustManager>(trust), null) }.socketFactory
+    tls.hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+    connection.instanceFollowRedirects = false
     try {
         connection.requestMethod = method
         connection.connectTimeout = 9000
@@ -94,13 +109,6 @@ private fun optionalTelemetry(base: String, token: String): Telemetry {
     var players = emptyList<PlayerSession>()
     var playersAvailable = false
     var metricsAvailable = false
-    try {
-        val m = callApi(base, token, "/metrics")
-        cpu = if (m.has("cpu") && !m.isNull("cpu")) m.optDouble("cpu") else null
-        ram = if (m.has("ramMib") && !m.isNull("ramMib")) m.optDouble("ramMib") else null
-        uptime = if (m.has("uptimeSeconds") && !m.isNull("uptimeSeconds")) m.optLong("uptimeSeconds") else null
-        metricsAvailable = true
-    } catch (_: Exception) { }
     try {
         val p = callApi(base, token, "/players")
         val array = p.optJSONArray("players") ?: JSONArray()
@@ -146,8 +154,8 @@ class MainActivity : ComponentActivity() {
                 error = Red
             )) {
                 Manager(
-                    initialUrl = prefs.getString("endpoint", DefaultEndpoint) ?: DefaultEndpoint,
-                    saveUrl = { prefs.edit().putString("endpoint", it).apply() }
+                    initialUrl = prefs.getString("lan_endpoint", DefaultEndpoint) ?: DefaultEndpoint,
+                    saveUrl = { prefs.edit().putString("lan_endpoint", it).apply() }
                 )
             }
         }
@@ -177,12 +185,12 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
         val result = withContext(Dispatchers.IO) {
             val status = callApi(endpoint, bearer, "/status")
             val active = status.optBoolean("running", false)
-            Pair(active, if (active) optionalTelemetry(endpoint, bearer) else Telemetry())
+            Triple(active, if (active) optionalTelemetry(endpoint, bearer) else Telemetry(playersAvailable = true), status.optString("state"))
         }
         running = result.first
         telemetry = result.second
         connected = true
-        if (!running) starting = false
+        starting = result.third == "starting"
         if (running) {
             telemetry.cpu?.let {
                 cpuHistory.add(it)
@@ -213,7 +221,7 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
                         break
                     }
                 }
-                delay(3000)
+                delay(1000)
             }
         }
     }
@@ -299,20 +307,20 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
             title = { Text("Connection settings") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("PC Cloudflare HTTPS control URL. Update this when your quick tunnel changes.", fontSize = 13.sp, color = Muted)
+                    Text("PC local Wi-Fi address.", fontSize = 13.sp, color = Muted)
                     OutlinedTextField(
                         value = inputUrl,
                         onValueChange = { inputUrl = it },
                         label = { Text("HTTPS API URL") },
                         singleLine = true
                     )
-                    Text("Admin token is never stored. Keep your PC, API and Cloudflare tunnel running.", fontSize = 12.sp, color = Muted)
+                    Text("Connect to the same Wi-Fi.", fontSize = 12.sp, color = Muted)
                 }
             },
             confirmButton = {
                 Button(onClick = {
                     val parsed = runCatching { URL(inputUrl.trim().trimEnd('/')) }.getOrNull()
-                    if (parsed?.protocol == "https" && !parsed.host.isNullOrBlank() && parsed.port == -1 && parsed.userInfo == null && (parsed.path.isEmpty() || parsed.path == "/")) {
+                    if (parsed?.protocol == "https" && !parsed.host.isNullOrBlank() && parsed.port == 8080 && parsed.userInfo == null && (parsed.path.isEmpty() || parsed.path == "/")) {
                         endpoint = inputUrl.trim().trimEnd('/')
                         saveUrl(endpoint)
                         token = ""
@@ -321,7 +329,7 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
                         telemetry = Telemetry()
                         error = ""
                         showSettings = false
-                    } else error = "Use an HTTPS URL with no path, port or user information."
+                    } else error = "Use the local HTTPS address with port 8080."
                 }) { Text("SAVE") }
             },
             dismissButton = { TextButton(onClick = { showSettings = false }) { Text("Cancel") } }
@@ -365,10 +373,7 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
                             Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(64.dp), tint = Green)
                         }
                         Spacer(Modifier.height(24.dp))
-                        Text("Your world. Your control.", fontSize = 23.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center)
-                        Spacer(Modifier.height(8.dp))
-                        Text("Start your Minecraft world securely with one tap.", fontSize = 14.sp, color = Muted, textAlign = TextAlign.Center)
-                        Spacer(Modifier.height(26.dp))
+                        Spacer(Modifier.height(16.dp))
                         Button(
                             onClick = { showToken = true },
                             enabled = !busy,
@@ -379,13 +384,9 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
                             Spacer(Modifier.width(10.dp))
                             Text(if (busy) "CONNECTING..." else "START SERVER", fontWeight = FontWeight.Black, letterSpacing = 1.sp)
                         }
-                        Spacer(Modifier.height(12.dp))
-                        Text("If already running, your existing server will be connected without restarting.", fontSize = 11.sp, color = Muted, textAlign = TextAlign.Center)
                     }
                 }
                 Spacer(Modifier.height(22.dp))
-                Text("SECURE ACCESS", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Green)
-                Text("Your admin token is requested when starting and stays in memory only.", fontSize = 13.sp, color = Muted)
             } else {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Text("WORLD STATUS", color = Muted, fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.weight(1f))
@@ -394,7 +395,7 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
                             when {
                                 !connected -> "CONNECTION LOST"
                                 starting -> "STARTING"
-                                running -> "PROCESS RUNNING"
+                                running -> "ONLINE"
                                 else -> "STOPPED"
                             },
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -410,35 +411,22 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
                         Text("Minecraft Java · Paper 26.3", color = Color(0xFFB4C7B6), fontSize = 12.sp)
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            if (connected && running) "Server process active" else if (starting) "Starting server..." else "Server unavailable",
+                            if (!connected) "Disconnected" else if (starting) "Starting server..." else if (running) "Server online" else "Server offline",
                             color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.ExtraBold
                         )
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "This state comes from the PC control API, not a cached public player service.",
-                            color = Color(0xFFB4C7B6), fontSize = 12.sp
-                        )
+
                     }
                 }
                 Spacer(Modifier.height(16.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    MetricCard("PLAYERS", if (telemetry.playersAvailable) telemetry.players.size.toString() + " / 5" else "—", Modifier.weight(1f))
-                    MetricCard("UPTIME", telemetry.uptimeSeconds?.let(::duration) ?: "—", Modifier.weight(1f))
-                }
-                Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    MetricCard("CPU", percent(telemetry.cpu), Modifier.weight(1f))
-                    MetricCard("RAM", memory(telemetry.ramMib), Modifier.weight(1f))
-                }
+                MetricCard("PLAYERS", if (telemetry.playersAvailable && connected) telemetry.players.size.toString() + " / 5" else "—", Modifier.fillMaxWidth())
                 Spacer(Modifier.height(20.dp))
                 Text("ACTIVE PLAYERS", fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
                 Spacer(Modifier.height(10.dp))
                 Surface(color = Color.White, shape = RoundedCornerShape(17.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(18.dp)) {
-                        if (!telemetry.playersAvailable) {
-                            Text("Player sessions not available yet", fontWeight = FontWeight.SemiBold, color = Ink)
+                        if (!connected || !telemetry.playersAvailable) {
+                            Text("Player data unavailable", fontWeight = FontWeight.SemiBold, color = Ink)
                             Spacer(Modifier.height(5.dp))
-                            Text("Your PC API needs the /players endpoint to show exact joins and playtime.", fontSize = 12.sp, color = Muted)
                         } else if (telemetry.players.isEmpty()) {
                             Text("No players online", fontSize = 14.sp, color = Muted)
                         } else {
@@ -463,21 +451,6 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
                                     )
                                 }
                             }
-                        }
-                    }
-                }
-                Spacer(Modifier.height(20.dp))
-                Text("LIVE PERFORMANCE", fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
-                Spacer(Modifier.height(10.dp))
-                Surface(color = Color.White, shape = RoundedCornerShape(17.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(18.dp)) {
-                        Text("CPU · last 60 readings", fontSize = 12.sp, color = Muted)
-                        Sparkline(cpuHistory.toList(), Green, 100.0)
-                        Spacer(Modifier.height(18.dp))
-                        Text("RAM · last 60 readings (GiB)", fontSize = 12.sp, color = Muted)
-                        Sparkline(ramHistory.toList(), Color(0xFF3A79B2), null)
-                        if (!telemetry.metricsAvailable) {
-                            Text("Charts appear when the PC API provides /metrics.", fontSize = 12.sp, color = Muted)
                         }
                     }
                 }
@@ -525,7 +498,6 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
                 }
             }
             Spacer(Modifier.height(30.dp))
-            Text("PRIVATE CONTROL  •  TOKEN NEVER SAVED", fontSize = 10.sp, color = Muted, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
             Spacer(Modifier.height(26.dp))
         }
     }
