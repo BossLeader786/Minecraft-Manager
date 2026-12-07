@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "live.toolx.minecraftmanager"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "live.toolx.minecraftmanager"
