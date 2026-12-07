@@ -200,7 +200,7 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit, store: TokenS
     var error by remember { mutableStateOf("") }
     var players by remember { mutableStateOf(Telemetry()) }
     var generation by remember { mutableStateOf(0) }
-    val address = "mcgraw-tumbling.tun.ply.gg"
+    var address by remember { mutableStateOf("") }
 
     fun readState(json: JSONObject): String = if (!json.optBoolean("running")) "offline" else
         when (json.optString("state")) { "starting" -> "starting"; "stopping" -> "stopping"; "ready" -> "ready"; else -> "checking" }
@@ -210,10 +210,11 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit, store: TokenS
             while (true) {
                 try {
                     val result = withContext(Dispatchers.IO) {
-                        val next = readState(callApi(endpoint, token, "/status"))
-                        Pair(next, if (next == "ready") optionalTelemetry(endpoint, token) else Telemetry())
+                        val status = callApi(endpoint, token, "/status")
+                        val next = readState(status)
+                        Triple(next, if (next == "ready") optionalTelemetry(endpoint, token) else Telemetry(), status.optString("serverAddress", ""))
                     }
-                    if (!busy) { state = result.first; players = result.second; error = "" }
+                    if (!busy) { state = result.first; players = result.second; address = result.third; error = "" }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     if (!busy) {
@@ -317,8 +318,8 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit, store: TokenS
                         Column(Modifier.padding(16.dp)) {
                             Text("SERVER ADDRESS", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(address, Modifier.weight(1f), fontSize = 14.sp)
-                                TextButton(onClick = {
+                                Text(address.ifBlank { "Address unavailable" }, Modifier.weight(1f), fontSize = 14.sp)
+                                TextButton(enabled = address.isNotBlank(), onClick = {
                                     val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                                     clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Server address", address))
                                 }) { Text("COPY") }
