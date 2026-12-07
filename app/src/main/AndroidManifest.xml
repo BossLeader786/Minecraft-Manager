@@ -4,6 +4,8 @@
     <application
         android:allowBackup="false"
         android:label="Minecraft Manager"
+        android:icon="@drawable/grass_block"
+        android:roundIcon="@drawable/grass_block"
         android:supportsRtl="true"
         android:usesCleartextTraffic="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
