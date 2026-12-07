@@ -1,6 +1,8 @@
 package live.toolx.minecraftmanager
 
 import android.os.Bundle
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.CancellationException
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
@@ -143,83 +145,83 @@ private fun percent(n: Double?): String = if (n == null || !n.isFinite()) "—"
 private fun memory(n: Double?): String = if (n == null || !n.isFinite()) "—"
     else String.format(Locale.US, "%.2f GiB", n / 1024)
 
+private class TokenStore(private val prefs: android.content.SharedPreferences) {
+    private fun key(): javax.crypto.SecretKey {
+        val ks = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey("manager-token", null) as? javax.crypto.SecretKey)?.let { return it }
+        return javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
+            init(android.security.keystore.KeyGenParameterSpec.Builder("manager-token",
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes("GCM").setEncryptionPaddings("NoPadding").build())
+        }.generateKey()
+    }
+    fun load(): String = runCatching {
+        val raw = android.util.Base64.decode(prefs.getString("encrypted_token", "") ?: "", 0)
+        if (raw.size <= 12) return ""
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key(), javax.crypto.spec.GCMParameterSpec(128, raw.copyOfRange(0,12)))
+        String(cipher.doFinal(raw.copyOfRange(12,raw.size)), Charsets.UTF_8)
+    }.getOrDefault("")
+    fun save(value: String) {
+        if (value.isEmpty()) { prefs.edit().remove("encrypted_token").commit(); return }
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, key())
+        check(prefs.edit().putString("encrypted_token", android.util.Base64.encodeToString(cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8)), 0)).commit())
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("manager_settings", MODE_PRIVATE)
+        val store = TokenStore(prefs)
         setContent {
-            MaterialTheme(colorScheme = lightColorScheme(
-                primary = Green, onPrimary = Color.White,
-                background = Paper, surface = Color.White,
-                onBackground = Ink, onSurface = Ink,
-                error = Red
-            )) {
-                Manager(
-                    initialUrl = prefs.getString("lan_endpoint", DefaultEndpoint) ?: DefaultEndpoint,
-                    saveUrl = { prefs.edit().putString("lan_endpoint", it).apply() }
-                )
+            MaterialTheme(colorScheme = lightColorScheme(primary = Green, onPrimary = Color.White,
+                background = Paper, surface = Color.White, onBackground = Ink, onSurface = Ink, error = Red)) {
+                Manager(prefs.getString("lan_endpoint", DefaultEndpoint) ?: DefaultEndpoint,
+                    { prefs.edit().putString("lan_endpoint", it).apply() }, store)
             }
         }
     }
 }
 
 @Composable
-private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
+private fun Manager(initialUrl: String, saveUrl: (String) -> Unit, store: TokenStore) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var endpoint by remember { mutableStateOf(initialUrl) }
-    var inputUrl by remember { mutableStateOf(endpoint) }
-    var token by remember { mutableStateOf("") } // Volatile; never saved.
-    var tokenInput by remember { mutableStateOf("") }
-    var showToken by remember { mutableStateOf(false) }
-    var showSettings by remember { mutableStateOf(false) }
-    var showStop by remember { mutableStateOf(false) }
+    var inputUrl by remember { mutableStateOf(initialUrl) }
+    var token by remember { mutableStateOf(store.load()) }
+    var typed by remember { mutableStateOf("") }
+    var state by remember { mutableStateOf("checking") }
     var busy by remember { mutableStateOf(false) }
-    var running by remember { mutableStateOf(false) }
-    var starting by remember { mutableStateOf(false) }
-    var connected by remember { mutableStateOf(false) }
+    var settings by remember { mutableStateOf(false) }
+    var confirmStop by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
-    var telemetry by remember { mutableStateOf(Telemetry()) }
-    val cpuHistory = remember { mutableStateListOf<Double>() }
-    val ramHistory = remember { mutableStateListOf<Double>() }
+    var players by remember { mutableStateOf(Telemetry()) }
+    var generation by remember { mutableStateOf(0) }
+    val address = "mcgraw-tumbling.tun.ply.gg"
 
-    suspend fun refresh(bearer: String) {
-        val result = withContext(Dispatchers.IO) {
-            val status = callApi(endpoint, bearer, "/status")
-            val active = status.optBoolean("running", false)
-            Triple(active, if (active) optionalTelemetry(endpoint, bearer) else Telemetry(playersAvailable = true), status.optString("state"))
-        }
-        running = result.first
-        telemetry = result.second
-        connected = true
-        starting = result.third == "starting"
-        if (running) {
-            telemetry.cpu?.let {
-                cpuHistory.add(it)
-                if (cpuHistory.size > 60) cpuHistory.removeAt(0)
-            }
-            telemetry.ramMib?.let {
-                ramHistory.add(it / 1024)
-                if (ramHistory.size > 60) ramHistory.removeAt(0)
-            }
-        } else {
-            cpuHistory.clear()
-            ramHistory.clear()
-        }
-    }
+    fun readState(json: JSONObject): String = if (!json.optBoolean("running")) "offline" else
+        when (json.optString("state")) { "starting" -> "starting"; "stopping" -> "stopping"; "ready" -> "ready"; else -> "checking" }
 
-    LaunchedEffect(token, endpoint) {
+    LaunchedEffect(token, endpoint, generation) {
         if (token.isNotBlank()) {
             while (true) {
                 try {
-                    refresh(token)
-                    error = ""
-                } catch (e: Exception) {
-                    connected = false
-                    error = e.message ?: "Unable to connect to PC."
-                    if (e.message == "Invalid admin token.") {
-                        token = ""
-                        running = false
-                        break
+                    val result = withContext(Dispatchers.IO) {
+                        val next = readState(callApi(endpoint, token, "/status"))
+                        Pair(next, if (next == "ready") optionalTelemetry(endpoint, token) else Telemetry())
+                    }
+                    if (!busy) { state = result.first; players = result.second; error = "" }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    if (!busy) {
+                        state = "disconnected"
+                        error = e.message ?: "PC unavailable"
+                        if (e is ApiError && e.message == "Invalid admin token.") {
+                            store.save(""); token = ""; break
+                        }
                     }
                 }
                 delay(1000)
@@ -227,308 +229,142 @@ private fun Manager(initialUrl: String, saveUrl: (String) -> Unit) {
         }
     }
 
-    fun connectAndStart(typed: String) {
+    fun login() {
         val fresh = typed.trim()
-        if (fresh.isEmpty()) {
-            error = "Enter your admin token."
-            return
+        if (busy || fresh.isEmpty()) return
+        busy = true; error = ""
+        scope.launch {
+            try {
+                val next = withContext(Dispatchers.IO) { readState(callApi(endpoint, fresh, "/status")) }
+                store.save(fresh)
+                state = next; token = fresh; typed = ""
+            } catch (e: Exception) { error = e.message ?: "Login failed" }
+            finally { busy = false }
         }
+    }
+
+    fun command(start: Boolean) {
         if (busy) return
-        busy = true
-        error = ""
-        showToken = false
-        tokenInput = ""
+        busy = true; confirmStop = false; error = ""
+        state = if (start) "starting" else "stopping"
         scope.launch {
             try {
-                val alreadyRunning = withContext(Dispatchers.IO) {
-                    callApi(endpoint, fresh, "/status").optBoolean("running", false)
-                }
-                if (!alreadyRunning) {
-                    withContext(Dispatchers.IO) { callApi(endpoint, fresh, "/start", "POST") }
-                    starting = true
-                }
-                token = fresh
-                connected = true
-                running = alreadyRunning
-            } catch (e: Exception) {
-                error = e.message ?: "Unable to start server."
-            } finally {
-                busy = false
-            }
+                withContext(Dispatchers.IO) { callApi(endpoint, token, if (start) "/start" else "/stop", "POST") }
+            } catch (e: Exception) { error = e.message ?: "Command failed"; state = "disconnected" }
+            finally { busy = false; generation++ }
         }
     }
 
-    fun stopServer() {
-        if (busy || token.isBlank()) return
-        showStop = false
-        busy = true
-        scope.launch {
-            try {
-                withContext(Dispatchers.IO) { callApi(endpoint, token, "/stop", "POST") }
-                starting = false
-            } catch (e: Exception) {
-                error = e.message ?: "Unable to stop server."
-            } finally { busy = false }
-        }
-    }
+    if (settings) AlertDialog(onDismissRequest = { settings = false },
+        title = { Text("Connection settings") },
+        text = { OutlinedTextField(inputUrl, { inputUrl = it }, label = { Text("HTTPS API URL") }, singleLine = true) },
+        confirmButton = { Button(onClick = {
+            val u = runCatching { URL(inputUrl.trim().trimEnd('/')) }.getOrNull()
+            if (u != null && u.protocol == "https" && u.host.isNotBlank() && u.port == 8080 && u.userInfo == null && u.path.isEmpty() && u.query == null && u.ref == null) {
+                endpoint = inputUrl.trim().trimEnd('/'); saveUrl(endpoint); state = "checking"; settings = false; error = ""
+            } else error = "Enter a local HTTPS URL with port 8080."
+        }) { Text("SAVE") } },
+        dismissButton = { TextButton(onClick = { settings = false }) { Text("Cancel") } })
+    if (confirmStop) AlertDialog(onDismissRequest = { confirmStop = false },
+        title = { Text("Stop server?") }, text = { Text("Online players will disconnect.") },
+        confirmButton = { Button(onClick = { command(false) }) { Text("STOP SERVER") } },
+        dismissButton = { TextButton(onClick = { confirmStop = false }) { Text("Cancel") } })
 
-    if (showToken) {
-        AlertDialog(
-            onDismissRequest = { showToken = false; tokenInput = "" },
-            title = { Text("Admin verification", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("Enter the same admin token used on your Minecraft website. It won't be stored on the phone.", color = Muted, fontSize = 13.sp)
-                    OutlinedTextField(
-                        value = tokenInput,
-                        onValueChange = { tokenInput = it },
-                        label = { Text("Admin token") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = { Button(onClick = { connectAndStart(tokenInput) }) { Text("VERIFY & START") } },
-            dismissButton = { TextButton(onClick = { showToken = false; tokenInput = "" }) { Text("Cancel") } }
-        )
-    }
-    if (showStop) {
-        AlertDialog(
-            onDismissRequest = { showStop = false },
-            title = { Text("Stop Minecraft server?") },
-            text = { Text("Online players will disconnect. Paper will receive a graceful stop command to save the world.") },
-            confirmButton = { Button(onClick = { stopServer() }, colors = ButtonDefaults.buttonColors(containerColor = Red)) { Text("STOP SERVER") } },
-            dismissButton = { TextButton(onClick = { showStop = false }) { Text("Cancel") } }
-        )
-    }
-    if (showSettings) {
-        AlertDialog(
-            onDismissRequest = { showSettings = false },
-            title = { Text("Connection settings") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("PC local Wi-Fi address.", fontSize = 13.sp, color = Muted)
-                    OutlinedTextField(
-                        value = inputUrl,
-                        onValueChange = { inputUrl = it },
-                        label = { Text("HTTPS API URL") },
-                        singleLine = true
-                    )
-                    Text("Connect to the same Wi-Fi.", fontSize = 12.sp, color = Muted)
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    val parsed = runCatching { URL(inputUrl.trim().trimEnd('/')) }.getOrNull()
-                    if (parsed?.protocol == "https" && !parsed.host.isNullOrBlank() && parsed.port == 8080 && parsed.userInfo == null && (parsed.path.isEmpty() || parsed.path == "/")) {
-                        endpoint = inputUrl.trim().trimEnd('/')
-                        saveUrl(endpoint)
-                        token = ""
-                        connected = false
-                        running = false
-                        telemetry = Telemetry()
-                        error = ""
-                        showSettings = false
-                    } else error = "Use the local HTTPS address with port 8080."
-                }) { Text("SAVE") }
-            },
-            dismissButton = { TextButton(onClick = { showSettings = false }) { Text("Cancel") } }
-        )
-    }
-
-    Column(
-        modifier = Modifier.fillMaxSize().background(Paper).statusBarsPadding().navigationBarsPadding()
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 18.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
+    Column(Modifier.fillMaxSize().background(Paper).statusBarsPadding().navigationBarsPadding()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
                 Text("MINECRAFT", fontWeight = FontWeight.Black, letterSpacing = 2.sp, color = Green, fontSize = 13.sp)
-                Text("Server Manager", fontWeight = FontWeight.ExtraBold, color = Ink, fontSize = 25.sp)
+                Text("Server Manager", fontWeight = FontWeight.ExtraBold, fontSize = 25.sp)
             }
-            IconButton(onClick = { inputUrl = endpoint; showSettings = true }) {
-                Icon(Icons.Rounded.Settings, contentDescription = "Connection settings", tint = Ink)
+            if (!busy) IconButton(onClick = { inputUrl = endpoint; settings = true }) {
+                Icon(Icons.Rounded.Settings, contentDescription = "Connection settings")
             }
         }
-
-        Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)
-        ) {
-            if (token.isBlank()) {
-                Spacer(Modifier.height(45.dp))
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = Color.White,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(28.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Box(
-                            modifier = Modifier.size(118.dp).clip(RoundedCornerShape(30.dp)).background(Lime),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(64.dp), tint = Green)
-                        }
-                        Spacer(Modifier.height(24.dp))
-                        Spacer(Modifier.height(16.dp))
-                        Button(
-                            onClick = { showToken = true },
-                            enabled = !busy,
-                            modifier = Modifier.fillMaxWidth().height(58.dp),
-                            shape = RoundedCornerShape(13.dp)
-                        ) {
-                            Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null)
-                            Spacer(Modifier.width(10.dp))
-                            Text(if (busy) "CONNECTING..." else "START SERVER", fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            when {
+                token.isBlank() -> {
+                    Text("Admin login", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    OutlinedTextField(typed, { typed = it }, label = { Text("Admin token") }, singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                    Button(onClick = { login() }, enabled = !busy && typed.isNotBlank(), modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                        if (busy) CircularProgressIndicator(Modifier.size(22.dp), color = Color.White) else Text("LOGIN")
+                    }
+                }
+                state == "offline" -> {
+                    Spacer(Modifier.height(45.dp))
+                    Surface(shape = RoundedCornerShape(24.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(Modifier.size(118.dp).clip(RoundedCornerShape(30.dp)).background(Lime), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.PowerSettingsNew, null, Modifier.size(64.dp), tint = Green)
+                            }
+                            Spacer(Modifier.height(40.dp))
+                            Button(onClick = { command(true) }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(13.dp)) {
+                                Text("START SERVER", fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                            }
                         }
                     }
                 }
-                Spacer(Modifier.height(22.dp))
-            } else {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Text("WORLD STATUS", color = Muted, fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    Surface(shape = RoundedCornerShape(50), color = if (connected && running) Lime else Color(0xFFFFE5BC)) {
-                        Text(
-                            when {
-                                !connected -> "CONNECTION LOST"
-                                starting -> "STARTING"
-                                running -> "ONLINE"
-                                else -> "STOPPED"
-                            },
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp,
-                            color = Ink
-                        )
+                state == "ready" -> {
+                    Surface(color = Ink, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("STATUS ACTIVE", color = Lime, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            Text("Boss Members", color = Color.White, fontSize = 25.sp, fontWeight = FontWeight.ExtraBold)
+                            Text("Minecraft Java · Paper 26.3", color = Color(0xFFB4C7B6), fontSize = 12.sp)
+                        }
                     }
-                }
-                Spacer(Modifier.height(12.dp))
-                Surface(color = Ink, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(22.dp)) {
-                        Text("Minecraft Java · Paper 26.3", color = Color(0xFFB4C7B6), fontSize = 12.sp)
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            if (!connected) "Disconnected" else if (starting) "Starting server..." else if (running) "Server online" else "Server offline",
-                            color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.ExtraBold
-                        )
-
+                    Surface(shape = RoundedCornerShape(16.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp)) {
+                            Text("SERVER ADDRESS", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(address, Modifier.weight(1f), fontSize = 14.sp)
+                                TextButton(onClick = {
+                                    val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Server address", address))
+                                }) { Text("COPY") }
+                            }
+                        }
                     }
-                }
-                Spacer(Modifier.height(16.dp))
-                MetricCard("PLAYERS", if (telemetry.playersAvailable && connected) telemetry.players.size.toString() + " / 5" else "—", Modifier.fillMaxWidth())
-                Spacer(Modifier.height(20.dp))
-                Text("ACTIVE PLAYERS", fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
-                Spacer(Modifier.height(10.dp))
-                Surface(color = Color.White, shape = RoundedCornerShape(17.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(18.dp)) {
-                        if (!connected || !telemetry.playersAvailable) {
-                            Text("Player data unavailable", fontWeight = FontWeight.SemiBold, color = Ink)
-                            Spacer(Modifier.height(5.dp))
-                        } else if (telemetry.players.isEmpty()) {
-                            Text("No players online", fontSize = 14.sp, color = Muted)
-                        } else {
-                            telemetry.players.forEach { player ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("ACTIVE PLAYERS", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                        Text(if (players.playersAvailable) "${players.players.size} / 5" else "—", color = Green, fontWeight = FontWeight.Bold)
+                    }
+                    Surface(shape = RoundedCornerShape(16.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp)) {
+                            if (!players.playersAvailable) Text("Player data unavailable", color = Muted)
+                            else if (players.players.isEmpty()) Text("No players online", color = Muted)
+                            else players.players.forEach { p ->
                                 Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Box(Modifier.size(38.dp).clip(RoundedCornerShape(9.dp)).background(Lime), contentAlignment = Alignment.Center) {
-                                        Text(player.name.take(1).uppercase(), color = Green, fontWeight = FontWeight.Bold)
-                                    }
+                                    Box(Modifier.size(40.dp).clip(RoundedCornerShape(9.dp)).background(Lime), contentAlignment = Alignment.Center) { Text(p.name.take(1).uppercase(), color = Green, fontWeight = FontWeight.Bold) }
                                     Spacer(Modifier.width(12.dp))
                                     Column(Modifier.weight(1f)) {
-                                        Text(player.name, fontWeight = FontWeight.Bold, color = Ink)
-                                        Text(player.version, fontSize = 12.sp, color = Green)
-                                        Text(
-                                            if (player.joinedAt > 0) "Joined " + java.text.SimpleDateFormat("hh:mm a", Locale.getDefault()).format(java.util.Date(player.joinedAt * 1000))
-                                            else "Join time unavailable",
-                                            fontSize = 11.sp, color = Muted
-                                        )
+                                        Text(p.name, fontWeight = FontWeight.Bold)
+                                        Text("Joined " + if (p.joinedAt > 0) java.text.SimpleDateFormat("hh:mm a", Locale.getDefault()).format(java.util.Date(p.joinedAt * 1000)) else "—", fontSize = 11.sp, color = Muted)
                                     }
-                                    Text(
-                                        player.durationSeconds?.let(::duration) ?:
-                                        if (player.joinedAt > 0) duration((System.currentTimeMillis() / 1000 - player.joinedAt)) else "—",
-                                        fontWeight = FontWeight.SemiBold, fontSize = 13.sp
-                                    )
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text(p.version, color = Green, fontWeight = FontWeight.Bold)
+                                        Text(p.durationSeconds?.let(::duration) ?: "—", fontSize = 12.sp, color = Muted)
+                                    }
                                 }
                             }
                         }
                     }
+                    Button(onClick = { confirmStop = true }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(56.dp), colors = ButtonDefaults.buttonColors(containerColor = Red)) { Text("STOP SERVER", fontWeight = FontWeight.Bold) }
                 }
-                Spacer(Modifier.height(20.dp))
-                if (connected && running) {
-                    Button(
-                        onClick = { showStop = true },
-                        enabled = !busy,
-                        modifier = Modifier.fillMaxWidth().height(56.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Red),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null)
-                        Spacer(Modifier.width(10.dp))
-                        Text("STOP SERVER", fontWeight = FontWeight.ExtraBold)
+                state == "disconnected" -> {
+                    Text("PC disconnected", fontWeight = FontWeight.Bold, fontSize = 22.sp)
+                    OutlinedButton(onClick = { state = "checking"; generation++ }) { Text("RETRY") }
+                }
+                else -> {
+                    Spacer(Modifier.height(100.dp))
+                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                        CircularProgressIndicator(color = Green)
+                        Text(when (state) { "starting" -> "Starting server…"; "stopping" -> "Saving and stopping…"; else -> "Checking server…" }, fontWeight = FontWeight.Bold)
                     }
-                } else if (connected) {
-                    Button(
-                        onClick = {
-                            if (!busy) {
-                                busy = true
-                                scope.launch {
-                                    try {
-                                        withContext(Dispatchers.IO) { callApi(endpoint, token, "/start", "POST") }
-                                        starting = true
-                                    } catch (e: Exception) {
-                                        error = e.message ?: "Unable to start."
-                                    } finally { busy = false }
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().height(56.dp),
-                        enabled = !busy
-                    ) { Text(if (busy) "STARTING..." else "START SERVER") }
-                }
-                Spacer(Modifier.height(18.dp))
-
-            }
-            if (error.isNotBlank()) {
-                Spacer(Modifier.height(18.dp))
-                Surface(shape = RoundedCornerShape(10.dp), color = Color(0xFFFFE8E3), modifier = Modifier.fillMaxWidth()) {
-                    Text(error, color = Red, fontSize = 12.sp, modifier = Modifier.padding(14.dp))
                 }
             }
-            Spacer(Modifier.height(30.dp))
-            Spacer(Modifier.height(26.dp))
-        }
-    }
-}
-
-@Composable
-private fun MetricCard(label: String, value: String, modifier: Modifier = Modifier) {
-    Surface(color = Color.White, shape = RoundedCornerShape(15.dp), modifier = modifier.height(92.dp)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.SpaceBetween) {
-            Text(label, fontSize = 11.sp, color = Muted, fontWeight = FontWeight.Bold)
-            Text(value, fontSize = 22.sp, color = Ink, fontWeight = FontWeight.ExtraBold)
-        }
-    }
-}
-
-@Composable
-private fun Sparkline(values: List<Double>, color: Color, fixedMax: Double?) {
-    Box(Modifier.fillMaxWidth().height(86.dp)) {
-        if (values.size < 2) {
-            Text("No live readings", color = Muted, fontSize = 12.sp, modifier = Modifier.align(Alignment.Center))
-        } else {
-            Canvas(Modifier.fillMaxSize().padding(vertical = 6.dp)) {
-                val ceiling = fixedMax ?: (values.maxOrNull() ?: 1.0).coerceAtLeast(1.0) * 1.2
-                val path = Path()
-                values.forEachIndexed { index, n ->
-                    val x = index.toFloat() / (values.size - 1) * size.width
-                    val y = size.height * (1f - (n / ceiling).toFloat().coerceIn(0f, 1f))
-                    if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                }
-                drawPath(path, color, style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round))
-            }
+            if (error.isNotBlank()) Text(error, color = Red, fontSize = 13.sp)
+            Spacer(Modifier.height(20.dp))
         }
     }
 }
